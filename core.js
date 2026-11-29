@@ -227,6 +227,21 @@ export function searchEntries(prepared, query, opts = {}) {
     return { items: out, tokens };
 }
 
+export const DEFAULT_TEMPLATE = 'Request: 引入{}的情节或设计。请根据{}的描述、效果和动态，主动、自然地将此内容引入到当前故事中，确保人物和位置关系不出错，不需要做额外铺垫。确保角色的行为和心理转变符合设定描述。';
+
+/**
+ * 填充注入模板。
+ * {} 或 {key} → 关键词；{name} → 条目名（备注）
+ * 模板为空时只注入关键词本身。
+ */
+export function fillTemplate(template, { key, name }) {
+    const k = String(key ?? '');
+    const n = String(name ?? k);
+    const tpl = String(template ?? '');
+    if (!tpl.trim()) return k;
+    return tpl.replace(/\{(key|name)?\}/g, (_, tag) => (tag === 'name' ? n : k));
+}
+
 /** 把匹配到的词用 <mark> 包起来，其余文本做 HTML 转义 */
 export function highlightHTML(text, tokens) {
     text = String(text ?? '');

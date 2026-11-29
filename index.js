@@ -1,23 +1,22 @@
 import {
-    parseWorldBook, parseQrSet, linkEntries, prepareEntries,
-    searchEntries, highlightHTML, makeSnippet, escapeHtml,
+    parseWorldBook, prepareEntries, searchEntries,
+    highlightHTML, makeSnippet, escapeHtml, fillTemplate, DEFAULT_TEMPLATE,
 } from './core.js';
 
 const MODULE = 'wbqrSearch';
 const LOG = '[世界书检索]';
+const SETTINGS_VERSION = 3;
 const DEFAULTS = {
     activeLibId: null,
     injectMode: 'append',       // append | replace
-    execMode: 'text',           // text | qr
+    template: DEFAULT_TEMPLATE,
     autoSend: false,
     closeAfterInject: true,
     showQuickButton: true,
     hideDisabled: false,
-    fields: { name: true, keys: true, content: true, qr: true },
+    fields: { name: true, keys: true, content: true },
     pageSize: 50,
 };
-
-const HOW_TEXT = { manual: '手动', name: '按名称', key: '按关键词', fuzzy: '模糊' };
 
 const ctx = () => SillyTavern.getContext();
 let S; // settings
@@ -30,9 +29,7 @@ const state = {
     tokens: [],
     shown: 0,
     active: 0,
-    filter: 'all',
     expanded: new Set(),
-    linking: null,
 };
 
 /* ---------------- 设置 ---------------- */
@@ -40,17 +37,19 @@ const state = {
 function initSettings() {
     const es = ctx().extensionSettings;
     es[MODULE] = es[MODULE] || {};
+    const s = es[MODULE];
     for (const [k, v] of Object.entries(DEFAULTS)) {
-        if (es[MODULE][k] === undefined) es[MODULE][k] = structuredClone(v);
+        if (s[k] === undefined) s[k] = structuredClone(v);
     }
-    es[MODULE].fields = Object.assign({}, DEFAULTS.fields, es[MODULE].fields);
-    // v1.0.1：默认改为追加到末尾，旧版保存的"替换"一次性迁移过来
-    if (!es[MODULE].settingsVersion || es[MODULE].settingsVersion < 2) {
-        es[MODULE].injectMode = 'append';
-        es[MODULE].settingsVersion = 2;
+    s.fields = Object.assign({}, DEFAULTS.fields, s.fields);
+    if (!s.settingsVersion || s.settingsVersion < SETTINGS_VERSION) {
+        s.injectMode = 'append';
+        delete s.execMode;
+        delete s.fields.qr;
+        s.settingsVersion = SETTINGS_VERSION;
         ctx().saveSettingsDebounced();
     }
-    S = es[MODULE];
+    S = s;
 }
 const saveSettings = () => ctx().saveSettingsDebounced();
 
@@ -75,7 +74,6 @@ function openDb() {
 }
 
 async function dbOp(mode, fn) {
-    if (memoryOnly) return fn(null);
     const db = await openDb();
     return new Promise((resolve, reject) => {
         const tx = db.transaction(STORE, mode);
@@ -104,7 +102,7 @@ async function dbDel(id) {
     await dbOp('readwrite', st => st.delete(id));
 }
 
-/* ---------------- 读取酒馆内已有的世界书 / 快速回复集 ---------------- */
+/* ---------------- 读取酒馆内已有的世界书 ---------------- */
 
 async function worldInfoModule() {
     const urls = [new URL('../../../world-info.js', import.meta.url).href, '/scripts/world-info.js'];
@@ -138,42 +136,12 @@ async function loadTavernWorld(name) {
     throw new Error(`无法读取世界书「${name}」`);
 }
 
-function qrApi() {
-    return window.quickReplyApi || null;
-}
-
-function getTavernQrSetNames() {
-    try { return qrApi()?.listSets?.() || []; } catch { return []; }
-}
-
-function loadTavernQrSet(name) {
-    const set = qrApi()?.getSetByName?.(name);
-    if (!set) throw new Error(`找不到快速回复集「${name}」`);
-    return {
-        name,
-        qrList: (set.qrList || []).map(q => ({ id: q.id, label: q.label, title: q.title, message: q.message })),
-    };
-}
-
 /* ---------------- 库 ---------------- */
 
 function useLib(lib) {
     state.lib = lib || null;
     state.expanded.clear();
-    state.linking = null;
-    if (!lib) { state.prepared = []; return; }
-    const qrItems = lib.qr?.items || [];
-    const qrById = new Map(qrItems.map(q => [q.id, q]));
-    const linkMap = linkEntries(lib.world.entries, qrItems, lib.overrides || {});
-    state.prepared = prepareEntries(lib.world.entries, linkMap, qrById);
-}
-
-function libStats(lib) {
-    const qrItems = lib.qr?.items || [];
-    const linkMap = linkEntries(lib.world.entries, qrItems, lib.overrides || {});
-    let linked = 0;
-    for (const v of linkMap.values()) if (v.qrId) linked++;
-    return { entries: lib.world.entries.length, qrs: qrItems.length, linked };
+    state.prepared = lib ? prepareEntries(lib.world.entries, new Map(), new Map()) : [];
 }
 
 const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
@@ -185,6 +153,17 @@ async function readJsonFile(file) {
 }
 
 /* ---------------- 注入 ---------------- */
+
+/** 当前生效的模板：库模板优先，其次全局模板 */
+function currentTemplate() {
+    const t = state.lib?.template;
+    return t && t.trim() ? t : S.template;
+}
+
+function injectTextOf(e, key) {
+    const k = key ?? e.keys[0] ?? e.name;
+    return fillTemplate(currentTemplate(), { key: k, name: e.name });
+}
 
 function insertText(text) {
     const ta = document.getElementById('send_textarea');
@@ -199,31 +178,16 @@ function insertText(text) {
     try { ta.setSelectionRange(ta.value.length, ta.value.length); } catch { /* ignore */ }
 }
 
-function injectTextOf(p) {
-    return p.qr ? p.qr.message : (p.e.keys[0] || '');
-}
-
-async function injectEntry(p) {
-    const text = injectTextOf(p);
-    if (!text) { toastr.warning('该条目没有关联快速回复，也没有关键词可注入'); return; }
-
+function injectEntry(e, key) {
+    const text = injectTextOf(e, key);
+    if (!text) { toastr.warning('这个条目没有可注入的内容'); return; }
     if (S.closeAfterInject) closePanel();
-
-    if (p.qr && S.execMode === 'qr' && state.lib?.qr?.name && qrApi()?.executeQuickReply) {
-        try {
-            await qrApi().executeQuickReply(state.lib.qr.name, p.qr.label);
-            return;
-        } catch (e) {
-            console.warn(LOG, '执行快速回复失败，改为直接注入文本', e);
-            toastr.info('酒馆中没有找到同名快速回复集/按钮，已改为直接注入文本');
-        }
-    }
     try {
         insertText(text);
         if (S.autoSend) document.getElementById('send_but')?.click();
-        else if (!S.closeAfterInject) toastr.success(`已注入：${text.length > 30 ? text.slice(0, 30) + '…' : text}`);
-    } catch (e) {
-        toastr.error(e.message);
+        else if (!S.closeAfterInject) toastr.success(`已注入：${key ?? e.keys[0] ?? e.name}`);
+    } catch (err) {
+        toastr.error(err.message);
     }
 }
 
@@ -261,11 +225,6 @@ function panelHtml() {
     <div class="wbqr-view" data-view="search">
       <div class="wbqr-toolbar">
         <select id="wbqr_lib_select" class="text_pole" title="当前检索库"></select>
-        <select id="wbqr_filter" class="text_pole" title="筛选">
-          <option value="all">全部条目</option>
-          <option value="linked">已关联快速回复</option>
-          <option value="unlinked">未关联</option>
-        </select>
       </div>
       <input id="wbqr_query" class="text_pole" type="search" autocomplete="off"
              placeholder="搜索名称 / 关键词 / 内容，空格分隔多个词；↑↓ 选择，回车注入">
@@ -274,7 +233,6 @@ function panelHtml() {
         <label><input type="checkbox" data-field="name">名称</label>
         <label><input type="checkbox" data-field="keys">关键词</label>
         <label><input type="checkbox" data-field="content">内容</label>
-        <label><input type="checkbox" data-field="qr">快速回复</label>
         <span id="wbqr_count" class="wbqr-count"></span>
       </div>
       <div id="wbqr_results" class="wbqr-results"></div>
@@ -289,37 +247,17 @@ function panelHtml() {
         <label class="wbqr-row"><span>库名称</span>
           <input id="wbqr_new_name" class="text_pole" placeholder="留空则使用世界书名称">
         </label>
-
         <label class="wbqr-row"><span>世界书</span>
           <select id="wbqr_wb_src" class="text_pole">
             <option value="tavern">酒馆里已有的世界书</option>
             <option value="file">从 JSON 文件导入</option>
           </select>
         </label>
-        <div class="wbqr-row wbqr-sub" data-src="wb-tavern">
+        <div class="wbqr-row wbqr-sub" data-src="tavern">
           <select id="wbqr_wb_tavern" class="text_pole"></select>
         </div>
-        <div class="wbqr-row wbqr-sub wbqr-hidden" data-src="wb-file">
+        <div class="wbqr-row wbqr-sub wbqr-hidden" data-src="file">
           <input id="wbqr_wb_file" type="file" accept=".json,application/json">
-        </div>
-
-        <label class="wbqr-row"><span>快速回复集</span>
-          <select id="wbqr_qr_src" class="text_pole">
-            <option value="tavern">酒馆里已有的快速回复集</option>
-            <option value="file">从 JSON 文件导入</option>
-            <option value="none">不使用（直接注入条目的第一个关键词）</option>
-          </select>
-        </label>
-        <div class="wbqr-row wbqr-sub" data-src="qr-tavern">
-          <select id="wbqr_qr_tavern" class="text_pole"></select>
-        </div>
-        <div class="wbqr-row wbqr-sub wbqr-hidden" data-src="qr-file">
-          <input id="wbqr_qr_file" type="file" accept=".json,application/json">
-        </div>
-
-        <div class="wbqr-hint">
-          快速回复会自动和条目配对：按钮名 = 条目名（备注）或关键词，或按钮内容包含条目关键词。
-          配对不对的条目，可以在检索结果里点 <i class="fa-solid fa-link"></i> 手动关联。
         </div>
         <button id="wbqr_create" class="menu_button wbqr-primary"><i class="fa-solid fa-plus"></i> 创建</button>
       </div>
@@ -364,11 +302,11 @@ function runSearch() {
         $('#wbqr_count').textContent = '';
         $('#wbqr_results').innerHTML = `
           <div class="wbqr-empty">还没有检索库。<br>
-            <button class="menu_button wbqr-goto-manage">去导入世界书和快速回复集</button></div>`;
+            <button class="menu_button wbqr-goto-manage">去导入世界书</button></div>`;
         return;
     }
     const { items, tokens } = searchEntries(state.prepared, $('#wbqr_query').value, {
-        fields: S.fields, filter: state.filter, hideDisabled: S.hideDisabled,
+        fields: S.fields, hideDisabled: S.hideDisabled,
     });
     state.results = items;
     state.tokens = tokens;
@@ -407,25 +345,13 @@ function cardHtml(p, idx) {
         e.constant ? '<span class="wbqr-badge">常驻</span>' : '',
         `<span class="wbqr-badge wbqr-badge-dim">#${escapeHtml(e.uid)}</span>`,
     ].join('');
-    const keys = e.keys.map(k => `<span class="wbqr-key">${highlightHTML(k, t)}</span>`).join('')
+    const multi = e.keys.length > 1;
+    const keys = e.keys.map((k, i) =>
+        `<span class="wbqr-key${multi ? ' wbqr-key-pick' : ''}${i === 0 ? ' wbqr-key-main' : ''}" data-key="${escapeHtml(k)}"
+               title="${multi ? '点击用这个关键词注入' : '关键词'}">${highlightHTML(k, t)}</span>`).join('')
         + e.secondaryKeys.map(k => `<span class="wbqr-key wbqr-key2" title="次要关键词">${highlightHTML(k, t)}</span>`).join('');
     const content = expanded ? highlightHTML(e.content, t) : highlightHTML(makeSnippet(e.content, t), t);
-
-    let qrHtml;
-    if (state.linking === e.uid) {
-        qrHtml = linkSelectHtml(p);
-    } else if (p.qr) {
-        const msg = p.qr.message.length > 60 ? p.qr.message.slice(0, 60) + '…' : p.qr.message;
-        qrHtml = `<i class="fa-solid fa-bolt"></i>
-          <span class="wbqr-qr-label">${highlightHTML(p.qr.label, t)}</span>
-          <span class="wbqr-badge wbqr-badge-dim">${HOW_TEXT[p.how] || ''}</span>
-          <code title="${escapeHtml(p.qr.message)}">${escapeHtml(msg)}</code>`;
-    } else if (state.lib?.qr) {
-        qrHtml = `<span class="wbqr-muted">未关联快速回复${e.keys[0] ? '，将注入关键词' : ''}</span>`;
-    } else {
-        qrHtml = e.keys[0] ? `<span class="wbqr-muted">将注入关键词</span> <code>${escapeHtml(e.keys[0])}</code>` : '';
-    }
-    const canInject = !!injectTextOf(p);
+    const fill = e.keys[0] ?? e.name;
 
     return `
 <div class="wbqr-item${e.disabled ? ' wbqr-disabled' : ''}" data-idx="${idx}">
@@ -436,27 +362,15 @@ function cardHtml(p, idx) {
   ${keys ? `<div class="wbqr-keys">${keys}</div>` : ''}
   ${e.content ? `<div class="wbqr-content${expanded ? ' expanded' : ''}" title="${expanded ? '点击收起' : '点击展开全文'}">${content}</div>` : ''}
   <div class="wbqr-item-foot">
-    <div class="wbqr-qr">${qrHtml}</div>
+    <div class="wbqr-qr"><span class="wbqr-muted">填入</span><code>${escapeHtml(fill)}</code>
+      ${multi ? '<span class="wbqr-muted wbqr-small">（点上面的关键词可换一个）</span>' : ''}</div>
     <div class="wbqr-actions">
-      ${state.lib?.qr ? '<button class="menu_button wbqr-act" data-act="link" title="手动关联快速回复"><i class="fa-solid fa-link"></i></button>' : ''}
-      <button class="menu_button wbqr-act" data-act="copy" title="复制要注入的内容" ${canInject ? '' : 'disabled'}><i class="fa-solid fa-copy"></i></button>
-      <button class="menu_button wbqr-act wbqr-primary" data-act="inject" ${canInject ? '' : 'disabled'}>
+      <button class="menu_button wbqr-act" data-act="copy" title="复制要注入的内容"><i class="fa-solid fa-copy"></i></button>
+      <button class="menu_button wbqr-act wbqr-primary" data-act="inject">
         <i class="fa-solid fa-arrow-right-to-bracket"></i> 注入</button>
     </div>
   </div>
 </div>`;
-}
-
-function linkSelectHtml(p) {
-    const items = state.lib.qr.items;
-    const ov = state.lib.overrides || {};
-    const cur = Object.prototype.hasOwnProperty.call(ov, p.e.uid) ? ov[p.e.uid] : '__auto';
-    const opts = [
-        `<option value="__auto"${cur === '__auto' ? ' selected' : ''}>（自动匹配）</option>`,
-        `<option value=""${cur === '' ? ' selected' : ''}>（不关联）</option>`,
-        ...items.map(q => `<option value="${escapeHtml(q.id)}"${cur === q.id ? ' selected' : ''}>${escapeHtml(q.label)}</option>`),
-    ];
-    return `<select class="text_pole wbqr-link-select">${opts.join('')}</select>`;
 }
 
 function markActive(scroll = true) {
@@ -475,21 +389,6 @@ function rerenderCard(idx) {
     markActive(false);
 }
 
-async function setOverride(uid, value) {
-    const lib = state.lib;
-    lib.overrides = lib.overrides || {};
-    if (value === '__auto') delete lib.overrides[uid];
-    else lib.overrides[uid] = value;
-    await dbPut(lib);
-    state.linking = null;
-    const scroll = $('#wbqr_results').scrollTop;
-    const shown = state.shown;
-    useLib(lib);
-    runSearch();
-    while (state.shown < shown && state.shown < state.results.length) renderMore();
-    $('#wbqr_results').scrollTop = scroll;
-}
-
 /* ---------------- 库管理 UI ---------------- */
 
 function renderLibList() {
@@ -499,54 +398,71 @@ function renderLibList() {
         return;
     }
     box.innerHTML = state.libs.map(lib => {
-        const st = libStats(lib);
-        const canSync = lib.world.source?.type === 'tavern' || lib.qr?.source?.type === 'tavern';
-        const src = [
-            `世界书：${escapeHtml(lib.world.name)}${lib.world.source?.type === 'file' ? '（文件）' : ''}`,
-            lib.qr ? `快速回复集：${escapeHtml(lib.qr.name)}${lib.qr.source?.type === 'file' ? '（文件）' : ''}` : '无快速回复集',
-        ].join(' · ');
+        const cur = state.lib?.id === lib.id;
+        const canSync = lib.world.source?.type === 'tavern';
+        const hasTpl = !!lib.template?.trim();
         return `
-<div class="wbqr-lib${state.lib?.id === lib.id ? ' current' : ''}" data-id="${escapeHtml(lib.id)}">
-  <div class="wbqr-lib-main">
-    <div class="wbqr-lib-name">${escapeHtml(lib.name)}${state.lib?.id === lib.id ? ' <span class="wbqr-badge">当前</span>' : ''}</div>
-    <div class="wbqr-muted">${st.entries} 个条目 · ${st.qrs} 个快速回复 · 已关联 ${st.linked}</div>
-    <div class="wbqr-muted wbqr-small">${src}</div>
-  </div>
-  <div class="wbqr-actions">
-    <button class="menu_button" data-lib-act="use" title="使用"><i class="fa-solid fa-check"></i></button>
-    <button class="menu_button" data-lib-act="rename" title="重命名"><i class="fa-solid fa-pen"></i></button>
-    ${canSync ? '<button class="menu_button" data-lib-act="sync" title="从酒馆重新读取最新内容"><i class="fa-solid fa-rotate"></i></button>' : ''}
-    <button class="menu_button" data-lib-act="delete" title="删除"><i class="fa-solid fa-trash"></i></button>
+<div class="wbqr-lib${cur ? ' current' : ''}" data-id="${escapeHtml(lib.id)}">
+  <div class="wbqr-lib-top">
+    <div class="wbqr-lib-main">
+      <div class="wbqr-lib-name">${escapeHtml(lib.name)}${cur ? ' <span class="wbqr-badge">当前</span>' : ''}</div>
+      <div class="wbqr-muted">${lib.world.entries.length} 个条目 · 世界书：${escapeHtml(lib.world.name)}${lib.world.source?.type === 'file' ? '（文件）' : ''}</div>
+      <div class="wbqr-muted wbqr-small">模板：${hasTpl ? '本库专用' : '使用全局模板'}</div>
+    </div>
+    <div class="wbqr-actions">
+      <button class="menu_button" data-lib-act="use" title="使用"><i class="fa-solid fa-check"></i></button>
+      <button class="menu_button" data-lib-act="template" title="设置本库专用模板"><i class="fa-solid fa-file-pen"></i></button>
+      <button class="menu_button" data-lib-act="rename" title="重命名"><i class="fa-solid fa-pen"></i></button>
+      ${canSync ? '<button class="menu_button" data-lib-act="sync" title="从酒馆重新读取最新内容"><i class="fa-solid fa-rotate"></i></button>' : ''}
+      <button class="menu_button" data-lib-act="delete" title="删除"><i class="fa-solid fa-trash"></i></button>
+    </div>
   </div>
 </div>`;
     }).join('');
 }
 
+function openLibTemplateEditor(lib, libEl) {
+    if (libEl.querySelector('.wbqr-tpl-editor')) { libEl.querySelector('.wbqr-tpl-editor').remove(); return; }
+    libEl.insertAdjacentHTML('beforeend', `
+<div class="wbqr-tpl-editor">
+  <textarea class="text_pole wbqr-tpl" rows="4" placeholder="留空则使用全局模板">${escapeHtml(lib.template || '')}</textarea>
+  <div class="wbqr-muted wbqr-small">{} 填关键词，{name} 填条目名</div>
+  <div class="wbqr-actions">
+    <button class="menu_button" data-tpl-act="fill">填入全局模板</button>
+    <button class="menu_button" data-tpl-act="cancel">取消</button>
+    <button class="menu_button wbqr-primary" data-tpl-act="save">保存</button>
+  </div>
+</div>`);
+    const ed = libEl.querySelector('.wbqr-tpl-editor');
+    const ta = ed.querySelector('textarea');
+    ta.focus();
+    ed.addEventListener('click', async ev => {
+        const act = ev.target.closest('[data-tpl-act]')?.dataset.tplAct;
+        if (act === 'fill') ta.value = S.template;
+        else if (act === 'cancel') ed.remove();
+        else if (act === 'save') {
+            lib.template = ta.value.trim() ? ta.value : '';
+            await dbPut(lib);
+            toastr.success(lib.template ? '已保存本库模板' : '本库改为使用全局模板');
+            renderLibList();
+        }
+    });
+}
+
 async function refreshTavernSources() {
-    const wbSel = $('#wbqr_wb_tavern');
-    const qrSel = $('#wbqr_qr_tavern');
-    const wbNames = await getTavernWorldNames().catch(() => []);
-    const qrNames = getTavernQrSetNames();
-    const keepWb = wbSel.value;
-    const keepQr = qrSel.value;
-    wbSel.innerHTML = wbNames.length
-        ? wbNames.map(n => `<option value="${escapeHtml(n)}">${escapeHtml(n)}</option>`).join('')
+    const sel = $('#wbqr_wb_tavern');
+    const names = await getTavernWorldNames().catch(() => []);
+    const keep = sel.value;
+    sel.innerHTML = names.length
+        ? names.map(n => `<option value="${escapeHtml(n)}">${escapeHtml(n)}</option>`).join('')
         : '<option value="">（没有读取到世界书，请改用文件导入）</option>';
-    qrSel.innerHTML = qrNames.length
-        ? qrNames.map(n => `<option value="${escapeHtml(n)}">${escapeHtml(n)}</option>`).join('')
-        : '<option value="">（没有读取到快速回复集，请改用文件导入）</option>';
-    if (keepWb && wbNames.includes(keepWb)) wbSel.value = keepWb;
-    if (keepQr && qrNames.includes(keepQr)) qrSel.value = keepQr;
+    if (keep && names.includes(keep)) sel.value = keep;
 }
 
 function updateSourceVisibility() {
-    const wb = $('#wbqr_wb_src').value;
-    const qr = $('#wbqr_qr_src').value;
-    document.querySelectorAll('#wbqr_panel [data-src]').forEach(el => {
-        const [kind, type] = el.dataset.src.split('-');
-        const cur = kind === 'wb' ? wb : qr;
-        el.classList.toggle('wbqr-hidden', cur !== type);
-    });
+    const src = $('#wbqr_wb_src').value;
+    document.querySelectorAll('#wbqr_panel [data-src]').forEach(el =>
+        el.classList.toggle('wbqr-hidden', el.dataset.src !== src));
 }
 
 async function loadWorldFromForm() {
@@ -565,38 +481,18 @@ async function loadWorldFromForm() {
     return world;
 }
 
-async function loadQrFromForm() {
-    const src = $('#wbqr_qr_src').value;
-    if (src === 'none') return null;
-    if (src === 'file') {
-        const f = $('#wbqr_qr_file').files[0];
-        if (!f) throw new Error('请选择快速回复集文件，或选择「不使用」');
-        const qr = parseQrSet(await readJsonFile(f), stripExt(f.name));
-        qr.source = { type: 'file', name: f.name };
-        return qr;
-    }
-    const name = $('#wbqr_qr_tavern').value;
-    if (!name) throw new Error('请选择快速回复集，或选择「不使用」');
-    const qr = parseQrSet(loadTavernQrSet(name), name);
-    qr.name = name;
-    qr.source = { type: 'tavern', name };
-    return qr;
-}
-
 async function createLib() {
     const btn = $('#wbqr_create');
     btn.disabled = true;
     try {
         const world = await loadWorldFromForm();
-        const qr = await loadQrFromForm();
         if (!world.entries.length) throw new Error('这个世界书里没有条目');
         const lib = {
             id: newId(),
             name: $('#wbqr_new_name').value.trim() || world.name,
             createdAt: Date.now(),
             world,
-            qr,
-            overrides: {},
+            template: '',
         };
         await dbPut(lib);
         state.libs.push(lib);
@@ -604,11 +500,9 @@ async function createLib() {
         saveSettings();
         useLib(lib);
         renderLibSelect();
-        const st = libStats(lib);
-        toastr.success(`${st.entries} 个条目${qr ? `，自动关联了 ${st.linked} / ${st.qrs} 个快速回复` : ''}`, `已创建「${lib.name}」`);
+        toastr.success(`${world.entries.length} 个条目`, `已创建「${lib.name}」`);
         $('#wbqr_new_name').value = '';
         $('#wbqr_wb_file').value = '';
-        $('#wbqr_qr_file').value = '';
         switchView('search');
         $('#wbqr_query').value = '';
         runSearch();
@@ -623,6 +517,7 @@ async function createLib() {
 async function libAction(id, act, btn) {
     const lib = state.libs.find(l => l.id === id);
     if (!lib) return;
+    const libEl = btn.closest('.wbqr-lib');
     if (act === 'use') {
         S.activeLibId = id;
         saveSettings();
@@ -630,8 +525,10 @@ async function libAction(id, act, btn) {
         renderLibSelect();
         switchView('search');
         runSearch();
+    } else if (act === 'template') {
+        openLibTemplateEditor(lib, libEl);
     } else if (act === 'rename') {
-        const nameEl = btn.closest('.wbqr-lib').querySelector('.wbqr-lib-name');
+        const nameEl = libEl.querySelector('.wbqr-lib-name');
         nameEl.innerHTML = `<input class="text_pole wbqr-rename" value="${escapeHtml(lib.name)}">`;
         const input = nameEl.querySelector('input');
         input.focus();
@@ -655,23 +552,14 @@ async function libAction(id, act, btn) {
         input.addEventListener('blur', () => finish(true));
     } else if (act === 'sync') {
         try {
-            if (lib.world.source?.type === 'tavern') {
-                const w = parseWorldBook(await loadTavernWorld(lib.world.source.name), lib.world.source.name);
-                w.name = lib.world.name;
-                w.source = lib.world.source;
-                lib.world = w;
-            }
-            if (lib.qr?.source?.type === 'tavern') {
-                const q = parseQrSet(loadTavernQrSet(lib.qr.source.name), lib.qr.source.name);
-                q.name = lib.qr.name;
-                q.source = lib.qr.source;
-                lib.qr = q;
-            }
+            const w = parseWorldBook(await loadTavernWorld(lib.world.source.name), lib.world.source.name);
+            w.name = lib.world.name;
+            w.source = lib.world.source;
+            lib.world = w;
             await dbPut(lib);
             if (state.lib?.id === id) useLib(lib);
             renderLibList();
-            const st = libStats(lib);
-            toastr.success(`${st.entries} 个条目，已关联 ${st.linked} 个快速回复`, '已同步');
+            toastr.success(`${w.entries.length} 个条目`, '已同步');
         } catch (e) {
             toastr.error(e.message || String(e), '同步失败');
         }
@@ -730,7 +618,7 @@ function bindPanel() {
             ev.preventDefault();
             if (timer) { clearTimeout(timer); timer = null; runSearch(); }
             const r = state.results[state.active];
-            if (r) injectEntry(r.p);
+            if (r) injectEntry(r.p.e);
         }
     });
 
@@ -751,13 +639,8 @@ function bindPanel() {
         useLib(lib);
         runSearch();
     });
-    $('#wbqr_filter').addEventListener('change', ev => {
-        state.filter = ev.target.value;
-        runSearch();
-    });
 
-    const results = $('#wbqr_results');
-    results.addEventListener('click', ev => {
+    $('#wbqr_results').addEventListener('click', ev => {
         const t = ev.target;
         if (t.closest('.wbqr-goto-manage')) { switchView('manage'); return; }
         if (t.closest('.wbqr-more')) { renderMore(); return; }
@@ -766,38 +649,26 @@ function bindPanel() {
         const idx = Number(item.dataset.idx);
         const r = state.results[idx];
         if (!r) return;
+        const e = r.p.e;
         const actBtn = t.closest('[data-act]');
         if (actBtn) {
-            const act = actBtn.dataset.act;
-            if (act === 'inject') injectEntry(r.p);
-            else if (act === 'copy') copyText(injectTextOf(r.p));
-            else if (act === 'link') {
-                state.linking = state.linking === r.p.e.uid ? null : r.p.e.uid;
-                rerenderCard(idx);
-                $(`#wbqr_results .wbqr-item[data-idx="${idx}"] .wbqr-link-select`)?.focus();
-            }
+            if (actBtn.dataset.act === 'inject') injectEntry(e);
+            else if (actBtn.dataset.act === 'copy') copyText(injectTextOf(e));
             return;
         }
+        const keyEl = t.closest('.wbqr-key-pick');
+        if (keyEl) { injectEntry(e, keyEl.dataset.key); return; }
         if (t.closest('.wbqr-content')) {
             if (window.getSelection()?.toString()) return; // 正在选中文本时不折叠
-            const uid = r.p.e.uid;
-            if (state.expanded.has(uid)) state.expanded.delete(uid); else state.expanded.add(uid);
+            if (state.expanded.has(e.uid)) state.expanded.delete(e.uid); else state.expanded.add(e.uid);
             rerenderCard(idx);
             return;
         }
-        if (t.closest('select, input, mark, code')) return;
         state.active = idx;
         markActive(false);
     });
-    results.addEventListener('change', ev => {
-        if (!ev.target.classList.contains('wbqr-link-select')) return;
-        const idx = Number(ev.target.closest('.wbqr-item').dataset.idx);
-        const r = state.results[idx];
-        if (r) setOverride(r.p.e.uid, ev.target.value);
-    });
 
     $('#wbqr_wb_src').addEventListener('change', updateSourceVisibility);
-    $('#wbqr_qr_src').addEventListener('change', updateSourceVisibility);
     $('#wbqr_create').addEventListener('click', createLib);
     $('#wbqr_lib_list').addEventListener('click', ev => {
         const btn = ev.target.closest('[data-lib-act]');
@@ -813,7 +684,7 @@ function settingsHtml() {
 <div class="wbqr-settings">
   <div class="inline-drawer">
     <div class="inline-drawer-toggle inline-drawer-header">
-      <b>世界书检索 · 快速回复注入</b>
+      <b>世界书检索 · 模板注入</b>
       <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
     </div>
     <div class="inline-drawer-content">
@@ -821,43 +692,57 @@ function settingsHtml() {
         <div id="wbqr_open_btn" class="menu_button"><i class="fa-solid fa-magnifying-glass"></i> 打开检索面板</div>
         <div id="wbqr_manage_btn" class="menu_button"><i class="fa-solid fa-database"></i> 管理检索库</div>
       </div>
+      <div class="wbqr-set-label">注入模板（全局）</div>
+      <textarea id="wbqr_set_template" class="text_pole" rows="5"></textarea>
+      <div class="wbqr-set-help">
+        <span><code>{}</code> 填条目的关键词，<code>{name}</code> 填条目名（备注）。留空则只注入关键词。</span>
+        <div id="wbqr_tpl_reset" class="menu_button">恢复默认</div>
+      </div>
+      <div class="wbqr-muted wbqr-small" id="wbqr_tpl_preview"></div>
       <label class="wbqr-row"><span>注入到输入框</span>
         <select id="wbqr_set_inject" class="text_pole">
           <option value="append">追加到已有内容末尾</option>
           <option value="replace">替换输入框内容</option>
         </select>
       </label>
-      <label class="wbqr-row"><span>快速回复处理</span>
-        <select id="wbqr_set_exec" class="text_pole">
-          <option value="text">只注入按钮的文本</option>
-          <option value="qr">像点击按钮一样执行（支持 STscript）</option>
-        </select>
-      </label>
       <label class="checkbox_label"><input type="checkbox" id="wbqr_set_autosend"> 注入后自动发送</label>
       <label class="checkbox_label"><input type="checkbox" id="wbqr_set_close"> 注入后关闭面板</label>
       <label class="checkbox_label"><input type="checkbox" id="wbqr_set_quick"> 在输入框旁显示快捷按钮</label>
       <label class="checkbox_label"><input type="checkbox" id="wbqr_set_hidedis"> 隐藏已禁用的条目</label>
-      <small class="wbqr-muted">也可以用斜杠命令 <code>/wbsearch 搜索词</code> 打开面板，方便放进快速回复按钮里。</small>
+      <small class="wbqr-muted">也可以用斜杠命令 <code>/wbsearch 搜索词</code> 打开面板。</small>
     </div>
   </div>
 </div>`;
 }
 
+function updateTemplatePreview() {
+    const el = $('#wbqr_tpl_preview');
+    if (el) el.textContent = '预览：' + fillTemplate(S.template, { key: '现实世界', name: '世界观·现实世界' });
+}
+
 function bindSettings() {
     $('#wbqr_open_btn').addEventListener('click', () => openPanel());
     $('#wbqr_manage_btn').addEventListener('click', () => { openPanel(); switchView('manage'); });
-    const sel = (id, key) => {
-        const el = $(id);
-        el.value = S[key];
-        el.addEventListener('change', () => { S[key] = el.value; saveSettings(); });
-    };
+
+    const tpl = $('#wbqr_set_template');
+    tpl.value = S.template;
+    tpl.addEventListener('input', () => { S.template = tpl.value; saveSettings(); updateTemplatePreview(); });
+    $('#wbqr_tpl_reset').addEventListener('click', () => {
+        tpl.value = S.template = DEFAULT_TEMPLATE;
+        saveSettings();
+        updateTemplatePreview();
+    });
+    updateTemplatePreview();
+
+    const inj = $('#wbqr_set_inject');
+    inj.value = S.injectMode;
+    inj.addEventListener('change', () => { S.injectMode = inj.value; saveSettings(); });
+
     const chk = (id, key, after) => {
         const el = $(id);
         el.checked = !!S[key];
         el.addEventListener('change', () => { S[key] = el.checked; saveSettings(); after?.(); });
     };
-    sel('#wbqr_set_inject', 'injectMode');
-    sel('#wbqr_set_exec', 'execMode');
     chk('#wbqr_set_autosend', 'autoSend');
     chk('#wbqr_set_close', 'closeAfterInject');
     chk('#wbqr_set_quick', 'showQuickButton', updateQuickButton);
@@ -901,7 +786,7 @@ function registerCommand() {
             c.SlashCommandParser.addCommandObject(c.SlashCommand.fromProps({
                 name: 'wbsearch',
                 callback: cb,
-                helpString: '打开世界书检索面板，可附带搜索词。例：<code>/wbsearch 魔法学院</code>',
+                helpString: '打开世界书检索面板，可附带搜索词。例：<code>/wbsearch 现实世界</code>',
             }));
             return;
         }
@@ -927,7 +812,6 @@ jQuery(async () => {
         renderLibSelect();
         updateSourceVisibility();
 
-        // 某些情况下底部输入栏比扩展晚渲染
         const { eventSource, event_types } = ctx();
         eventSource?.on?.(event_types?.APP_READY, addMenuEntries);
         console.log(LOG, `已加载，${state.libs.length} 个检索库`);
