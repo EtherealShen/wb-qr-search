@@ -7,7 +7,7 @@ const MODULE = 'wbqrSearch';
 const LOG = '[世界书检索]';
 const DEFAULTS = {
     activeLibId: null,
-    injectMode: 'replace',      // replace | append
+    injectMode: 'append',       // append | replace
     execMode: 'text',           // text | qr
     autoSend: false,
     closeAfterInject: true,
@@ -44,6 +44,12 @@ function initSettings() {
         if (es[MODULE][k] === undefined) es[MODULE][k] = structuredClone(v);
     }
     es[MODULE].fields = Object.assign({}, DEFAULTS.fields, es[MODULE].fields);
+    // v1.0.1：默认改为追加到末尾，旧版保存的"替换"一次性迁移过来
+    if (!es[MODULE].settingsVersion || es[MODULE].settingsVersion < 2) {
+        es[MODULE].injectMode = 'append';
+        es[MODULE].settingsVersion = 2;
+        ctx().saveSettingsDebounced();
+    }
     S = es[MODULE];
 }
 const saveSettings = () => ctx().saveSettingsDebounced();
@@ -817,8 +823,8 @@ function settingsHtml() {
       </div>
       <label class="wbqr-row"><span>注入到输入框</span>
         <select id="wbqr_set_inject" class="text_pole">
+          <option value="append">追加到已有内容末尾</option>
           <option value="replace">替换输入框内容</option>
-          <option value="append">追加到已有内容后面</option>
         </select>
       </label>
       <label class="wbqr-row"><span>快速回复处理</span>
