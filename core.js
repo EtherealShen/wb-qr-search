@@ -242,6 +242,56 @@ export function fillTemplate(template, { key, name }) {
     return tpl.replace(/\{(key|name)?\}/g, (_, tag) => (tag === 'name' ? n : k));
 }
 
+const escapeRegex = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const PH = /^\{(key|name)?\}$/;
+
+/**
+ * 把模板编译成正则，用来在输入框里找到之前由同一模板生成的句子。
+ * 同一个占位符第二次出现时用反向引用，保证前后填的是同一组词。
+ */
+export function templateRegex(template) {
+    const tpl = String(template ?? '');
+    if (!tpl.trim()) return null;
+    const parts = tpl.split(/(\{(?:key|name)?\})/).filter(x => x !== '');
+    let src = '';
+    let kIdx = 0;
+    let nIdx = 0;
+    let groups = 0;
+    parts.forEach((part, i) => {
+        if (!PH.test(part)) { src += escapeRegex(part); return; }
+        const isName = part === '{name}';
+        const ref = isName ? nIdx : kIdx;
+        if (ref) { src += `\\${ref}`; return; }
+        const atStart = i === 0;
+        const atEnd = i === parts.length - 1;
+        // 两头没有固定文字时，不能跨越空白，以免吞掉输入框里的其他内容
+        src += atEnd ? '(\\S+)' : atStart ? '(\\S+?)' : '([^]+?)';
+        groups++;
+        if (isName) nIdx = groups; else kIdx = groups;
+    });
+    if (!groups) return null;
+    return { re: new RegExp(src), kIdx, nIdx };
+}
+
+/**
+ * 尝试把新词并入输入框里已有的同模板句子。
+ * 返回 null：没找到可合并的句子；{ dup: true }：这个词已经引入过；否则 { text } 为合并后的输入框内容。
+ */
+export function mergeIntoText(text, template, { key, name }, sep = '、') {
+    const t = templateRegex(template);
+    if (!t) return null;
+    const m = t.re.exec(String(text ?? ''));
+    if (!m) return null;
+    sep = sep || '、';
+    const keys = t.kIdx ? m[t.kIdx].split(sep) : [];
+    const names = t.nIdx ? m[t.nIdx].split(sep) : [];
+    if (t.kIdx ? keys.includes(key) : names.includes(name)) return { dup: true };
+    keys.push(key);
+    names.push(name);
+    const filled = fillTemplate(template, { key: keys.join(sep), name: names.join(sep) });
+    return { text: text.slice(0, m.index) + filled + text.slice(m.index + m[0].length) };
+}
+
 /** 把匹配到的词用 <mark> 包起来，其余文本做 HTML 转义 */
 export function highlightHTML(text, tokens) {
     text = String(text ?? '');

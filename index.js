@@ -1,6 +1,6 @@
 import {
     parseWorldBook, prepareEntries, searchEntries,
-    highlightHTML, makeSnippet, escapeHtml, fillTemplate, DEFAULT_TEMPLATE,
+    highlightHTML, makeSnippet, escapeHtml, fillTemplate, mergeIntoText, DEFAULT_TEMPLATE,
 } from './core.js';
 
 const MODULE = 'wbqrSearch';
@@ -10,6 +10,8 @@ const DEFAULTS = {
     activeLibId: null,
     injectMode: 'append',       // append | replace
     template: DEFAULT_TEMPLATE,
+    mergeRepeat: true,          // 追加时合并到已有的同模板句子
+    mergeSep: '、',
     autoSend: false,
     closeAfterInject: true,
     showQuickButton: true,
@@ -165,27 +167,44 @@ function injectTextOf(e, key) {
     return fillTemplate(currentTemplate(), { key: k, name: e.name });
 }
 
-function insertText(text) {
+/** 返回 'merged' | 'dup' | 'appended' | 'replaced' */
+function insertEntryText(e, key) {
     const ta = document.getElementById('send_textarea');
     if (!ta) throw new Error('找不到输入框');
+    const k = key ?? e.keys[0] ?? e.name;
+    let result;
     if (S.injectMode === 'append' && ta.value.trim()) {
-        ta.value = ta.value.replace(/\s+$/, '') + ' ' + text;
+        const merged = S.mergeRepeat
+            ? mergeIntoText(ta.value, currentTemplate(), { key: k, name: e.name }, S.mergeSep)
+            : null;
+        if (merged?.dup) return 'dup';
+        if (merged) {
+            ta.value = merged.text;
+            result = 'merged';
+        } else {
+            ta.value = ta.value.replace(/\s+$/, '') + ' ' + injectTextOf(e, key);
+            result = 'appended';
+        }
     } else {
-        ta.value = text;
+        ta.value = injectTextOf(e, key);
+        result = 'replaced';
     }
     ta.dispatchEvent(new Event('input', { bubbles: true }));
     ta.focus();
     try { ta.setSelectionRange(ta.value.length, ta.value.length); } catch { /* ignore */ }
+    return result;
 }
 
 function injectEntry(e, key) {
     const text = injectTextOf(e, key);
     if (!text) { toastr.warning('这个条目没有可注入的内容'); return; }
     if (S.closeAfterInject) closePanel();
+    const word = key ?? e.keys[0] ?? e.name;
     try {
-        insertText(text);
+        const result = insertEntryText(e, key);
+        if (result === 'dup') { toastr.info(`「${word}」已经引入过了`); return; }
         if (S.autoSend) document.getElementById('send_but')?.click();
-        else if (!S.closeAfterInject) toastr.success(`已注入：${key ?? e.keys[0] ?? e.name}`);
+        else if (!S.closeAfterInject) toastr.success(`${result === 'merged' ? '已合并' : '已注入'}：${word}`);
     } catch (err) {
         toastr.error(err.message);
     }
@@ -699,6 +718,10 @@ function settingsHtml() {
         <div id="wbqr_tpl_reset" class="menu_button">恢复默认</div>
       </div>
       <div class="wbqr-muted wbqr-small" id="wbqr_tpl_preview"></div>
+      <label class="checkbox_label"><input type="checkbox" id="wbqr_set_merge"> 多次引入时合并到同一句（追加模式下）</label>
+      <label class="wbqr-row"><span>合并分隔符</span>
+        <input id="wbqr_set_sep" class="text_pole" placeholder="、">
+      </label>
       <label class="wbqr-row"><span>注入到输入框</span>
         <select id="wbqr_set_inject" class="text_pole">
           <option value="append">追加到已有内容末尾</option>
@@ -717,7 +740,10 @@ function settingsHtml() {
 
 function updateTemplatePreview() {
     const el = $('#wbqr_tpl_preview');
-    if (el) el.textContent = '预览：' + fillTemplate(S.template, { key: '现实世界', name: '世界观·现实世界' });
+    if (!el) return;
+    const one = fillTemplate(S.template, { key: '现实世界', name: '世界观·现实世界' });
+    const two = S.mergeRepeat ? mergeIntoText(one, S.template, { key: '艾琳', name: '角色·艾琳' }, S.mergeSep) : null;
+    el.textContent = '预览：' + one + (two?.text ? `\n再引入「艾琳」后：${two.text}` : '');
 }
 
 function bindSettings() {
@@ -744,6 +770,10 @@ function bindSettings() {
         el.addEventListener('change', () => { S[key] = el.checked; saveSettings(); after?.(); });
     };
     chk('#wbqr_set_autosend', 'autoSend');
+    chk('#wbqr_set_merge', 'mergeRepeat', updateTemplatePreview);
+    const sep = $('#wbqr_set_sep');
+    sep.value = S.mergeSep;
+    sep.addEventListener('input', () => { S.mergeSep = sep.value || '、'; saveSettings(); updateTemplatePreview(); });
     chk('#wbqr_set_close', 'closeAfterInject');
     chk('#wbqr_set_quick', 'showQuickButton', updateQuickButton);
     chk('#wbqr_set_hidedis', 'hideDisabled', () => { if (state.lib) runSearch(); });
